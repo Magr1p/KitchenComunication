@@ -12,6 +12,7 @@ from typing import BinaryIO, Callable, Optional
 MAX_MESSAGE_SIZE = 4096
 VALID_ROLES = {"kitchen", "pizzeria"}
 VALID_STATES = {"idle", "requested", "ready"}
+SEASON_TABLE_LIMITS = {"winter": 20, "summer": 40}
 
 
 def _encode_message(message: dict[str, object]) -> bytes:
@@ -53,6 +54,7 @@ class SocketServer:
         self._accept_thread: Optional[threading.Thread] = None
         self._clients: set[_ClientConnection] = set()
         self._rooms: dict[str, dict[str, str]] = {}
+        self._room_layouts: dict[str, dict[str, object]] = {}
 
     def start(self, port: int, host: str = "0.0.0.0") -> None:
         if self._listener is not None:
@@ -138,6 +140,10 @@ class SocketServer:
             with self._lock:
                 self._clients.add(client)
                 self._rooms.setdefault(channel_id, {"Tisch 1": "idle"})
+                self._room_layouts.setdefault(
+                    channel_id,
+                    {"season": "winter", "table_count": 1},
+                )
             self._send_snapshot(client)
             self._on_status("Gerät mit ID '{}' verbunden.".format(channel_id))
 
@@ -164,6 +170,42 @@ class SocketServer:
         message: dict[str, object],
     ) -> None:
         message_type = message.get("type")
+        if message_type == "set_layout":
+            season = message.get("season")
+            table_count = message.get("table_count")
+            if (
+                not isinstance(season, str)
+                or season not in SEASON_TABLE_LIMITS
+                or not isinstance(table_count, int)
+                or isinstance(table_count, bool)
+                or not 1 <= table_count <= SEASON_TABLE_LIMITS[season]
+            ):
+                self._send_to(
+                    client,
+                    {
+                        "type": "error",
+                        "message": "Ungültige Saison oder Tischanzahl.",
+                    },
+                )
+                return
+
+            with self._lock:
+                previous_tables = self._rooms.setdefault(
+                    client.channel_id, {"Tisch 1": "idle"}
+                )
+                self._rooms[client.channel_id] = {
+                    "Tisch {}".format(number): previous_tables.get(
+                        "Tisch {}".format(number), "idle"
+                    )
+                    for number in range(1, table_count + 1)
+                }
+                self._room_layouts[client.channel_id] = {
+                    "season": season,
+                    "table_count": table_count,
+                }
+            self._broadcast_snapshot(client.channel_id)
+            return
+
         if message_type == "add_table":
             table = message.get("table")
             if not isinstance(table, str) or not 1 <= len(table.strip()) <= 40:
@@ -218,7 +260,18 @@ class SocketServer:
     def _snapshot(self, channel_id: str) -> dict[str, object]:
         with self._lock:
             tables = dict(self._rooms.get(channel_id, {"Tisch 1": "idle"}))
-        return {"type": "snapshot", "tables": tables}
+            layout = dict(
+                self._room_layouts.get(
+                    channel_id,
+                    {"season": "winter", "table_count": 1},
+                )
+            )
+        return {
+            "type": "snapshot",
+            "tables": tables,
+            "season": layout["season"],
+            "table_count": layout["table_count"],
+        }
 
     def _send_snapshot(self, client: _ClientConnection) -> None:
         self._send_to(client, self._snapshot(client.channel_id))
@@ -265,10 +318,12 @@ class SocketCommunicator:
         on_snapshot: Callable[[dict[str, str]], None],
         on_connection: Callable[[bool, str], None],
         on_error: Callable[[str], None],
+        on_layout: Optional[Callable[[str, int], None]] = None,
     ) -> None:
         self._on_snapshot = on_snapshot
         self._on_connection = on_connection
         self._on_error = on_error
+        self._on_layout = on_layout
         self._stop_event = threading.Event()
         self._send_lock = threading.Lock()
         self._socket_lock = threading.Lock()
@@ -301,6 +356,23 @@ class SocketCommunicator:
 
     def send_action(self, table: str, action: str) -> None:
         self._send({"type": "action", "table": table, "action": action})
+
+    def set_layout(self, season: str, table_count: int) -> None:
+        if season not in SEASON_TABLE_LIMITS:
+            raise ValueError("Unbekannte Saison.")
+        if (
+            not isinstance(table_count, int)
+            or isinstance(table_count, bool)
+            or not 1 <= table_count <= SEASON_TABLE_LIMITS[season]
+        ):
+            raise ValueError("Ungültige Tischanzahl für diese Saison.")
+        self._send(
+            {
+                "type": "set_layout",
+                "season": season,
+                "table_count": table_count,
+            }
+        )
 
     def close(self) -> None:
         self._stop_event.set()
@@ -363,6 +435,21 @@ class SocketCommunicator:
                             for table, state in tables.items()
                         ):
                             self._on_snapshot(tables)
+                            season = message.get("season")
+                            table_count = message.get("table_count")
+                            if (
+                                isinstance(season, str)
+                                and season in SEASON_TABLE_LIMITS
+                                and isinstance(table_count, int)
+                                and not isinstance(table_count, bool)
+                                and 1 <= table_count <= SEASON_TABLE_LIMITS[season]
+                            ):
+                                if self._on_layout is not None:
+                                    self._on_layout(season, table_count)
+                            elif "season" in message or "table_count" in message:
+                                self._on_error(
+                                    "Der Server hat ungültige Layoutdaten gesendet."
+                                )
                         else:
                             self._on_error("Der Server hat ungültige Tischdaten gesendet.")
                     elif message.get("type") == "error":
